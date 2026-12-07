@@ -1,5 +1,17 @@
 # Changelog
 
+## v1.2 — 2026-12-07
+
+Published the collaboration script finalized on 2026-12-03.
+
+- Integrated DOI-based OpenAlex supplementation into the collaboration script and kept the researchmap importer as a separate source file.
+- Added per-researcher collaboration metrics and a sorted collaborator breakdown with distinct shared-paper counts, reported affiliations, and identity evidence.
+- Allowed usable source evidence to support a result when another lookup is incomplete or has a DOI mismatch. Kept review flags for conflicting evidence.
+- Expanded recognition of countries in affiliation text and reused verified institution names. A report can count when an overseas country is verified even if the institution name is still pending.
+- Updated the setup and data-format instructions for the four generated result and review tabs.
+
+Regression checks included DOI mismatch handling, repeated affiliations, and unpunctuated affiliation addresses.
+
 ## V1 — 2026-12-01
 
 Initial version for sharing the overseas collaboration analysis add-on.

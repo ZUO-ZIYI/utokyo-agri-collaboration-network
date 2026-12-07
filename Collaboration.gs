@@ -1,5 +1,5 @@
 /**
- * Overseas Collaboration Analysis - V1. Initial release: 2026-12-01.
+ * Overseas coauthors add-on with OpenAlex fallback for missing affiliations.
  * Add this file beside Code.gs in the SAME spreadsheet-bound Apps Script project.
  * Run updateOverseasCollaborations manually after importing researchmap papers.
  * No changes to Code.gs, existing menus, triggers, credentials or SNS state.
@@ -9,14 +9,16 @@
  * Missing/unresolved affiliations go to Collaboration_Checks, not the results.
  * OVERSEAS_REPORTED describes available metadata, not proof of all appointments
  * or physical residence. No affiliation inference by name, nationality or Gemini.
- * APIs: Crossref + PubMed E-utilities (paper metadata), ROR v2 (institutions).
- * No API key is required. Optional contact email is blank for portable sharing.
+ * APIs: Crossref + PubMed E-utilities (paper metadata), ROR v2 (institutions), OpenAlex (missing author affiliations).
+ * Optional: set OPENALEX_API_KEY in Apps Script Project Settings > Script properties.
  */
 var ARC_COLLAB_CONFIG = {
   memberSheet: 'test',
   paperSheet: 'published_papers',
   resultSheet: 'Collaboration',
   checkSheet: 'Collaboration_Checks',
+  summarySheet: 'Collaboration_Summary',
+  collaboratorSheet: 'Collaboration_By_Collaborator',
   cacheSheet: '_Collaboration_Cache',
   years: 5,
   memberIds: [], // Empty = all members. Optional researchmap IDs, preserving case.
@@ -26,6 +28,9 @@ var ARC_COLLAB_CONFIG = {
   maxRorRequests: 22,
   enablePubMed: true,
   maxPubMedRequests: 40, // ESearch and EFetch share this per-run budget.
+  enableOpenAlex: true,
+  maxOpenAlexRequests: 20,
+  openAlexIntervalMilliseconds: 350,
   maxRunMilliseconds: 210000,
   crossrefIntervalMilliseconds: 1100,
   rorIntervalMilliseconds: 6500,
@@ -58,6 +63,7 @@ var ARC_COLLAB_LEGACY_CHECK_HEADERS_ = [
 var ARC_COLLAB_CACHE_HEADERS_ = [
   'kind','key','status','fetched_at','next_retry_at','data_json','last_error','last_attempt_at'
 ];
+var ARC_COLLAB_PENDING_INSTITUTION_ = 'Institution pending verification';
 
 /** Entry point. Main results are incremental: retain existing rows, insert missing keys only. */
 function updateOverseasCollaborations() {
@@ -67,14 +73,25 @@ function updateOverseasCollaborations() {
     var ss = SpreadsheetApp.getActiveSpreadsheet();
     if (!ss) throw Error('Open this script from its Google Sheet: Extensions > Apps Script.');
     var cfg = ARC_COLLAB_CONFIG, input = arcCollabInput_(ss, cfg);
+    arcCollabValidateOutput_(ss.getSheetByName(cfg.summarySheet),ARC_COLLAB_SUMMARY_HEADERS_);
+    arcCollabValidateOutput_(ss.getSheetByName(cfg.collaboratorSheet),ARC_COLLAB_COLLABORATOR_HEADERS_,
+      ARC_COLLAB_PREVIOUS_COLLABORATOR_HEADERS_);
     arcCollabPrepareLayouts_(ss,cfg);
     var ctx = arcCollabContext_(ss, cfg), results = [], checks = input.checks.slice();
+    var correctionDois=new Set(input.correctionDois);
     input.jobs.forEach(function(job) {
       var metadata = arcCollabEnrichedPaper_(job,ctx);
       job.sourceUrls=metadata.sourceUrls||[];
       (metadata.notices||[]).forEach(function(notice){
         checks.push(arcCollabCheck_(job,null,notice.status,notice.reason,'',metadata.fetchedAt));
       });
+      if(metadata.skipCorrection){
+        correctionDois.add(job.doi);
+        ctx.savedRows.forEach(function(row,i){
+          if(row[1]===job.member.id&&arcCollabDoi_(row[12])===job.doi)ctx.savedReviewRows[i+2]=true;
+        });
+        return;
+      }
       if (!metadata.data) {
         checks.push(arcCollabCheck_(job,null,metadata.status,metadata.error || 'Run again to continue pending queries.','',metadata.fetchedAt));
         return;
@@ -92,29 +109,54 @@ function updateOverseasCollaborations() {
           return;
         }
         var assessed = arcCollabAuthor_(author,ctx);
+        if(cfg.enableOpenAlex&&!assessed.countryConflict&&/^(?:MISSING_AFFILIATIONS|AFFILIATION_REVIEW)$/.test(assessed.status)){
+          var supplemental=arcCollabOpenAlexFallback_(job,paper,author,ctx);
+          if(assessed.status==='MISSING_AFFILIATIONS'||/^(?:OVERSEAS_REPORTED|EXCLUDED_JAPAN)$/.test(supplemental.status))
+            assessed=supplemental;
+        }
+        var evidenceAuthor=assessed.sourceUrl?Object.assign({},author,{
+          sourceUrls:arcCollabUnique_((author.sourceUrls||job.sourceUrls).concat(assessed.sourceUrl))
+        }):author;
+        var evidenceDate=assessed.fetchedAt||metadata.fetchedAt;
         if (assessed.status !== 'OVERSEAS_REPORTED') {
-          checks.push(arcCollabCheck_(job,author,assessed.status,assessed.reason,
-            arcCollabRawAffiliations_(author),metadata.fetchedAt));
+          checks.push(arcCollabCheck_(job,evidenceAuthor,assessed.status,assessed.reason,
+            assessed.raw||arcCollabRawAffiliations_(author),evidenceDate));
           var historicalIssue=assessed.status==='EXCLUDED_JAPAN'||
             /PUBMED_(?:AUTHOR_MATCH|AUTHOR_LIST|CORRECTION|AUTHOR|COLLECTIVE_AUTHOR)_REVIEW/.test(author.reviewStatus||'');
           var savedMatch=false;
           if(historicalIssue)ctx.savedRows.forEach(function(row,i){
-            if(arcCollabSavedAuthor_(row,job,author)){savedMatch=true;ctx.savedReviewRows[i+2]=true;}
+            if(arcCollabSavedAuthor_(row,job,author)){
+               savedMatch=true;
+               ctx.savedReviewRows[i+2]=assessed.sourceUrl?'REVIEW_REQUIRED_OPENALEX':true;
+             }
           });
           if(savedMatch)
-            checks.push(arcCollabCheck_(job,author,'SAVED_RESULT_REVIEW',
+            checks.push(arcCollabCheck_(job,evidenceAuthor,'SAVED_RESULT_REVIEW',
               'A saved result has new exclusion/review evidence. Its historical cells were retained; verify it before reuse.',
-              arcCollabRawAffiliations_(author),metadata.fetchedAt));
+              assessed.raw||arcCollabRawAffiliations_(author),evidenceDate));
           return;
         }
+        var pendingInstitutions=assessed.affiliations.filter(function(affiliation){
+          return affiliation.name===ARC_COLLAB_PENDING_INSTITUTION_;
+        });
+        if(pendingInstitutions.length){
+          checks.push(arcCollabCheck_(job,evidenceAuthor,'INSTITUTION_NAME_REVIEW',
+            'Overseas affiliation counted. The country is known; the institution name requires verification.',
+            arcCollabUnique_(pendingInstitutions.map(function(item){return item.raw;})).join('\n'),evidenceDate));
+        }
         assessed.affiliations.forEach(function(affiliation) {
+          var basis=affiliation.method.indexOf('OPENALEX')===0?'OpenAlex authorship affiliation; '+assessed.sourceUrl:
+            'Paper-reported affiliations; '+(assessed.metadataSources||author.metadataSources||['Crossref']).join(' + ')+' + '+
+              (affiliation.method.indexOf('PAPER_ADDRESS_COUNTRY')===0?'Country explicitly stated in paper address':'ROR');
+          if(affiliation.name===ARC_COLLAB_PENDING_INSTITUTION_)basis+='; institution name pending verification';
+          else if(/COUNTRY_ONLY$/.test(affiliation.method))basis+='; institution text as reported';
           results.push({memberOrder:job.memberOrder, date:job.dateSort, doi:job.doi, author:index,
             values:[job.member.name,job.member.id,job.date,job.title || paper.title,job.journal || paper.journal,
               job.doi,'https://doi.org/'+job.doi,author.name,author.orcid,affiliation.name,
               affiliation.country,affiliation.code,affiliation.raw,affiliation.ror,
-              'Paper-reported affiliations; '+(author.metadataSources||['Crossref']).join(' + ')+' + ROR',
+              basis,
               metadata.stale || assessed.stale ? 'OVERSEAS_REPORTED_STALE' : 'OVERSEAS_REPORTED',
-              metadata.fetchedAt,index+1]});
+              evidenceDate,index+1]});
         });
       });
     });
@@ -130,8 +172,10 @@ function updateOverseasCollaborations() {
       return ARC_COLLAB_RESULT_COLUMN_ORDER_.map(function(index){return r.values[index];});
     }),memberOrder,
       'New papers: rolling '+cfg.years+' years ending '+input.today+'. Existing records are retained; '+
-      'only missing researcher/DOI/author/institution records are inserted. One row per institution. '+
+      'Only missing records are inserted. When an address confirms the country but the institution name is unresolved, '+
+      'a country-only row retains the original affiliation text. '+
       'OVERSEAS_REPORTED describes paper-reported affiliations, not unreported appointments or residence.');
+    arcCollabWriteMetrics_(ss,cfg,input,added.rows,correctionDois);
     checks=arcCollabUniqueChecks_(checks);
     var perMember=input.members.map(function(member){
       var records=checks.filter(function(row){return row[1]===member.id;}),counts={};
@@ -140,12 +184,13 @@ function updateOverseasCollaborations() {
         addedRows:added.byMember[member.id]||0,totalRows:added.totals[member.id]||0,
         pending:records.filter(function(row){return /PENDING/.test(row[7]);}).length,
         excludedJapan:counts.EXCLUDED_JAPAN||0,missingAffiliations:counts.MISSING_AFFILIATIONS||0,
-        affiliationReview:counts.AFFILIATION_REVIEW||0};
+        affiliationReview:counts.AFFILIATION_REVIEW||0,institutionNameReview:counts.INSTITUTION_NAME_REVIEW||0};
       checks.push(arcCollabCheck_({member:member,date:'',title:'',doi:''},null,'RESEARCHER_SUMMARY',
-        'Papers in scope: '+summary.papers+'; new institution rows: '+summary.addedRows+
-        '; saved institution rows: '+summary.totalRows+'; pending: '+summary.pending+
+        'Papers in scope: '+summary.papers+'; new result rows: '+summary.addedRows+
+        '; saved result rows: '+summary.totalRows+'; pending: '+summary.pending+
         '; excluded Japanese-affiliated author records: '+summary.excludedJapan+
         '; missing affiliations: '+summary.missingAffiliations+'; affiliation review: '+summary.affiliationReview+
+        '; counted with institution names pending: '+summary.institutionNameReview+
         '. Zero new rows can mean no confirmed overseas affiliations, not an execution failure.','',new Date().toISOString()));
       return summary;
     });
@@ -157,15 +202,15 @@ function updateOverseasCollaborations() {
       'Current diagnostics (not an append-only history); one RESEARCHER_SUMMARY per member. '+
       'Japanese-affiliated exclusions, missing affiliations and pending requests are not overseas results. '+
       'If PENDING appears, rerun updateOverseasCollaborations; completed queries are cached. '+
-      'These rows are not included in the overseas results.');
+      'INSTITUTION_NAME_REVIEW records already count because the reported countries are known.');
     var report = {members:input.members.length,papers:input.jobs.length,institutionRows:added.total,
       existingRows:added.existing,addedRows:added.added,savedRowsFlaggedForReview:savedReviewCount,perMember:perMember,
-      checkRows:checks.length,crossrefRequests:ctx.count.CROSSREF,rorRequests:ctx.count.ROR,pubmedRequests:ctx.count.PUBMED,
+      checkRows:checks.length,crossrefRequests:ctx.count.CROSSREF,rorRequests:ctx.count.ROR,pubmedRequests:ctx.count.PUBMED,openAlexRequests:ctx.count.OPENALEX,
       from:input.cutoff,to:input.today,
       pending:checks.filter(function(r){return /PENDING/.test(r[7]);}).length};
     Logger.log(JSON.stringify(report));
     ss.toast('New rows: '+report.addedRows+'; saved overseas rows: '+report.institutionRows+'; checks: '+report.checkRows+
-      '; pending: '+report.pending+'. See Collaboration / Collaboration_Checks.','Coauthor analysis',10);
+      '; pending: '+report.pending+'. See Collaboration_Summary for metrics.','Coauthor analysis',10);
     return report;
   } finally {lock.releaseLock();}
 }
@@ -276,7 +321,7 @@ function arcCollabInput_(ss,cfg) {
   ['researcher_id','publication_date','identifiers.doi'].forEach(function(h){if(c[h]===undefined)throw Error('published_papers is missing '+h);});
   if(c['paper_title.en']===undefined&&c['paper_title.ja']===undefined)throw Error('published_papers is missing paper_title.en/ja.');
   var today=Utilities.formatDate(new Date(),ss.getSpreadsheetTimeZone()||'Asia/Tokyo','yyyy-MM-dd');
-  var cutoff=arcCollabWindow_(today,cfg.years),jobs=Object.create(null),checks=[],matched=0;
+  var cutoff=arcCollabWindow_(today,cfg.years),jobs=Object.create(null),checks=[],papers=[],correctionDois=new Set(),matched=0;
   function cell(row,h){return c[h]===undefined?'':row[c[h]];}
   values.slice(1).forEach(function(row,index){
     var owner=byId[arcCollabText_(cell(row,'researcher_id'))];
@@ -302,9 +347,22 @@ function arcCollabInput_(ss,cfg) {
     if(date.first<cutoff || date.last>today){checks.push(arcCollabCheck_(job,null,'DATE_BOUNDARY_REVIEW','Year/month is insufficient to decide the five-year or future-date boundary.','',''));return;}
     var raw=cell(row,'identifiers.doi'),dois;
     try{dois=Array.isArray(raw)?raw:arcCollabText_(raw).charAt(0)==='['?JSON.parse(raw):raw?[raw]:[];}
-    catch(e){checks.push(arcCollabCheck_(job,null,'INVALID_DOI','Malformed DOI array.','',''));return;}
-    if(!Array.isArray(dois)||dois.some(function(d){return !arcCollabDoi_(d);})){checks.push(arcCollabCheck_(job,null,'INVALID_DOI','Invalid DOI in source row '+(index+2)+'.','',''));return;}
-    dois=arcCollabUnique_(dois.map(arcCollabDoi_));
+    catch(e){dois=null;}
+    var invalidDoi=!Array.isArray(dois)||dois.some(function(d){return !arcCollabDoi_(d);});
+    dois=invalidDoi?[]:arcCollabUnique_(dois.map(arcCollabDoi_));
+    var paperDoi=dois.length===1?dois[0]:'';
+    var correction=[cell(row,'paper_title.en'),cell(row,'paper_title.ja')].some(arcCollabIsCorrectionTitle_);
+    if(correction&&paperDoi)correctionDois.add(paperDoi);
+    if(!correction){
+      var recordId=arcCollabText_(cell(row,'rm:id'));
+      var recordUrl=arcCollabText_(cell(row,'@id')).replace(/[?#].*$/,'').replace(/\/$/,'');
+      var recordKey=arcCollabText_(cell(row,'record_key'));
+      var fingerprint=job.title?JSON.stringify([job.date,arcCollabPersonKey_(job.title),arcCollabPersonKey_(job.journal)]):'row:'+(index+2);
+      papers.push({memberId:owner.member.id,doi:paperDoi,fingerprint:fingerprint,recordKeys:arcCollabUnique_([
+        recordId?'researchmap:'+recordId:'',recordUrl?'url:'+recordUrl:'',recordKey?'source:'+recordKey:''
+      ])});
+    }
+    if(invalidDoi){checks.push(arcCollabCheck_(job,null,'INVALID_DOI','Invalid DOI in source row '+(index+2)+'.','',''));return;}
     if(dois.length!==1){checks.push(arcCollabCheck_(job,null,dois.length?'MULTIPLE_DOIS':'NO_DOI','One unambiguous DOI is needed for this paper.','',''));return;}
     var rawPmids=cell(row,'identifiers.pm_id'),pmids=[];
     try{pmids=Array.isArray(rawPmids)?rawPmids:arcCollabText_(rawPmids).charAt(0)==='['?JSON.parse(rawPmids):rawPmids?[rawPmids]:[];}catch(e){pmids=[];}
@@ -320,7 +378,7 @@ function arcCollabInput_(ss,cfg) {
     checks.push(arcCollabCheck_(job,null,'SOURCE_DATE_CONFLICT','Duplicate DOI has conflicting source publication dates.','',''));return false;
   });
   list.sort(function(a,b){return a.memberOrder-b.memberOrder||b.dateSort.localeCompare(a.dateSort)||a.doi.localeCompare(b.doi);});
-  return {members:members,memberNames:names,jobs:list,checks:checks,today:today,cutoff:cutoff};
+  return {members:members,memberNames:names,jobs:list,checks:checks,papers:papers,correctionDois:correctionDois,today:today,cutoff:cutoff};
 }
 
 function arcCollabCheck_(job,author,status,reason,raw,checkedAt) {
@@ -347,7 +405,7 @@ function arcCollabContext_(ss,cfg) {
     saved.getRange(2,1,saved.getLastRow()-1,ARC_COLLAB_RESULT_HEADERS_.length).getValues():[];
   return {ss:ss,cfg:cfg,cache:cache,memo:Object.create(null),enriched:Object.create(null),savedRows:savedRows,savedReviewRows:Object.create(null),
     dirty:false,deadline:Date.now()+cfg.maxRunMilliseconds,
-    count:{CROSSREF:0,ROR:0,PUBMED:0},blocked:{},lastRequest:{CROSSREF:0,ROR:0,PUBMED:0}};
+    count:{CROSSREF:0,ROR:0,PUBMED:0,OPENALEX:0},blocked:{},lastRequest:{CROSSREF:0,ROR:0,PUBMED:0,OPENALEX:0}};
 }
 function arcCollabFetch_(kind,key,url,transform,ctx,format) {
   var service=kind.indexOf('PUBMED')===0?'PUBMED':kind;
@@ -364,8 +422,10 @@ function arcCollabFetch_(kind,key,url,transform,ctx,format) {
       return ctx.memo[memoKey]={status:'OK',data:previous.data,fetchedAt:previous.fetchedAt,stale:false};
     if(Date.parse(previous.retryAt)>now)return ctx.memo[memoKey]=previousResult(previous.status,previous.error);
   }
-  var limit=service==='CROSSREF'?ctx.cfg.maxCrossrefRequests:service==='ROR'?ctx.cfg.maxRorRequests:ctx.cfg.maxPubMedRequests;
-  var interval=service==='CROSSREF'?ctx.cfg.crossrefIntervalMilliseconds:service==='ROR'?ctx.cfg.rorIntervalMilliseconds:ctx.cfg.pubmedIntervalMilliseconds;
+  var limit=service==='CROSSREF'?ctx.cfg.maxCrossrefRequests:service==='ROR'?ctx.cfg.maxRorRequests:
+    service==='OPENALEX'?ctx.cfg.maxOpenAlexRequests:ctx.cfg.maxPubMedRequests;
+  var interval=service==='CROSSREF'?ctx.cfg.crossrefIntervalMilliseconds:service==='ROR'?ctx.cfg.rorIntervalMilliseconds:
+    service==='OPENALEX'?ctx.cfg.openAlexIntervalMilliseconds:ctx.cfg.pubmedIntervalMilliseconds;
   var control=ctx.cache[JSON.stringify(['CONTROL',service])];
   if(control&&control.data&&Number(control.data.blockedUntil)>now)
     return ctx.memo[memoKey]=previousResult('PENDING_'+service,'Service backoff is active. Try again later.');
@@ -378,14 +438,19 @@ function arcCollabFetch_(kind,key,url,transform,ctx,format) {
   ctx.lastRequest[service]=attempt;ctx.count[service]++;
   ctx.cache[JSON.stringify(['CONTROL',service])]={kind:'CONTROL',key:service,status:'OK',fetchedAt:stamp,retryAt:'',
     data:{last:attempt},error:'',attemptAt:stamp};ctx.dirty=true;
-  var data=null,error='',status='OK',retryAt='';
+  var data=null,error='',status='OK',retryAt='',retryDelay=0;
   try{
-    var response=UrlFetchApp.fetch(url,{muteHttpExceptions:true,followRedirects:true,
-      headers:{Accept:format==='xml'?'application/xml':'application/json','User-Agent':'ARC-BRES-Coauthor-Analysis/2026-11-30'}});
+    var headers={Accept:format==='xml'?'application/xml':'application/json','User-Agent':'ARC-BRES-Coauthor-Analysis/2026-11-30'};
+    if(service==='OPENALEX'){
+      if(ctx.openAlexKey===undefined)ctx.openAlexKey=arcCollabText_(PropertiesService.getScriptProperties().getProperty('OPENALEX_API_KEY'));
+      if(ctx.openAlexKey)headers.Authorization='Bearer '+ctx.openAlexKey;
+    }
+    var response=UrlFetchApp.fetch(url,{muteHttpExceptions:true,headers:headers});
     var code=response.getResponseCode();
     if(code!==200){
       status=code===404?'NOT_FOUND':code===429?'RATE_LIMITED':'HTTP_'+code;
-      if(code===429||code===403)ctx.blocked[service]=true;
+      if(code===429||code===403||(service==='OPENALEX'&&code===401))ctx.blocked[service]=true;
+      if(service==='OPENALEX'&&code===429)retryDelay=arcCollabOpenAlexRetryDelay_(response);
       throw Error(kind+' '+status);
     }
     data=transform(format==='xml'?response.getContentText():JSON.parse(response.getContentText()));
@@ -395,11 +460,13 @@ function arcCollabFetch_(kind,key,url,transform,ctx,format) {
     error=kind+' '+status;data=null;
     var delay=status==='NOT_FOUND'?7*86400000:status==='RATE_LIMITED'?15*60000:
       /^HTTP_5/.test(status)?5*60000:ctx.cfg.failedCacheHours*3600000;
-    retryAt=new Date(Date.now()+delay).toISOString();
+    if(service==='OPENALEX'&&(status==='HTTP_401'||status==='HTTP_403'))delay=5*60000;
+    retryAt=new Date(Date.now()+(retryDelay||delay)).toISOString();
     if(status==='RATE_LIMITED'||status==='HTTP_403')
       ctx.cache[JSON.stringify(['CONTROL',service])].data.blockedUntil=Date.parse(retryAt);
   }
-  if(status!=='OK'&&previous&&previous.status==='OK'&&previous.data){
+  var openAlexRejected=service==='OPENALEX'&&/^OPENALEX_|^NOT_FOUND$/.test(status);
+  if(status!=='OK'&&!openAlexRejected&&previous&&previous.status==='OK'&&previous.data){
     previous.retryAt=retryAt;previous.error=error;previous.attemptAt=stamp;
     return ctx.memo[memoKey]=previousResult(status,error);
   }
@@ -483,12 +550,13 @@ function arcCollabParsePubMed_(xml,doi) {
   var pmid=text(child(citation,'PMID'));
   if(!/^[1-9]\d*$/.test(pmid))throw Error('ARC_COLLAB_PUBMED_XML_INVALID');
   var corrections=children(child(citation,'CommentsCorrectionsList'),'CommentsCorrections').filter(function(item){
-    return /^(ErratumIn|RetractionIn|ExpressionOfConcernIn|UpdateIn)$/.test(attribute(item,'RefType'));
+    return /^(ErratumIn|ErratumFor|RetractionIn|RetractionOf|ExpressionOfConcernIn|ExpressionOfConcernFor|UpdateIn)$/.test(attribute(item,'RefType'));
   }).map(function(item){return {type:attribute(item,'RefType'),pmid:text(child(item,'PMID'))};});
   var types=children(child(article,'PublicationTypeList'),'PublicationType').map(text);
   return {doi:doi,pmid:pmid,title:text(child(article,'ArticleTitle')),
     journal:text(child(child(article,'Journal'),'Title')),corrections:corrections,
-    publicationNotice:types.some(function(t){return /Retracted Publication|Published Erratum|Expression of Concern/i.test(t);}),
+    publicationTypes:types,
+    publicationNotice:types.some(function(t){return /Retracted Publication|Retraction of Publication|Published Erratum|Expression of Concern/i.test(t);}),
     authors:children(child(article,'AuthorList'),'Author').map(function(author){
       var given=text(child(author,'ForeName'))||text(child(author,'Initials')),family=text(child(author,'LastName'));
       var collective=text(child(author,'CollectiveName'));
@@ -518,12 +586,15 @@ function arcCollabCleanAffiliations_(affiliations) {
   return result;
 }
 /** Match within one DOI only; never copy the whole paper's affiliations to each author. */
-function arcCollabMergePubMedAuthors_(crossrefAuthors,pubmed) {
+function arcCollabPubMedNameKey_(name) {
+  return arcCollabPersonKey_(name).replace(/[\s\p{Pd}\u00ad]+/gu,'');
+}
+function arcCollabMergePubMedAuthors_(crossrefAuthors,pubmed,requiresReview) {
   var source='https://pubmed.ncbi.nlm.nih.gov/'+pubmed.pmid+'/',hasBase=crossrefAuthors.length>0;
   var authors=hasBase?crossrefAuthors:pubmed.authors,counts=Object.create(null);
-  authors.forEach(function(a){var k=arcCollabPersonKey_(a.name);counts[k]=(counts[k]||0)+1;});
+  authors.forEach(function(a){var k=arcCollabPubMedNameKey_(a.name);counts[k]=(counts[k]||0)+1;});
   return authors.map(function(original){
-    var author=JSON.parse(JSON.stringify(original)),match=null,reason='';
+    var author=JSON.parse(JSON.stringify(original)),match=null,reason='',conflict=false;
     author.metadataSources=hasBase?['Crossref']:['PubMed'];author.sourceUrls=[source];
     author.affiliations=arcCollabCleanAffiliations_(author.affiliations||[]);
     if(!hasBase)match=original;
@@ -532,55 +603,125 @@ function arcCollabMergePubMedAuthors_(crossrefAuthors,pubmed) {
       if(sameOrcid.length===1)match=sameOrcid[0];
       else if(sameOrcid.length>1)reason='A repeated ORCID makes the author mapping ambiguous.';
       if(!match&&!reason){
-        var nameKey=arcCollabPersonKey_(author.name),exact=pubmed.authors.filter(function(a){return arcCollabPersonKey_(a.name)===nameKey;});
+        var nameKey=arcCollabPubMedNameKey_(author.name),exact=pubmed.authors.filter(function(a){return nameKey&&arcCollabPubMedNameKey_(a.name)===nameKey;});
         if(exact.length===1&&counts[nameKey]===1)match=exact[0];
         else if(exact.length>1||counts[nameKey]>1)reason='Repeated author names cannot be matched safely.';
         else {
-          var initials=pubmed.authors.filter(function(a){return a.initialName&&arcCollabPersonKey_(a.initialName)===nameKey;});
+          var initials=pubmed.authors.filter(function(a){return nameKey&&a.initialName&&arcCollabPubMedNameKey_(a.initialName)===nameKey;});
           if(initials.length===1)match=initials[0];
           else reason='No unique author identity match between Crossref and PubMed.';
         }
       }
-      if(match&&author.orcid&&match.orcid&&author.orcid!==match.orcid){match=null;reason='The author ORCIDs conflict across sources.';}
+      if(match&&author.orcid&&match.orcid&&author.orcid!==match.orcid){
+        match=null;conflict=true;reason='The author ORCIDs conflict across sources.';
+      }
     }
+    if(hasBase&&match&&match.reviewStatus)match=null;
     if(match){
       author.orcid=author.orcid||match.orcid;
+      if(hasBase)author.affiliationSources=[
+        {name:'Crossref',affiliations:author.affiliations},
+        {name:'PubMed',affiliations:arcCollabCleanAffiliations_(match.affiliations||[])}
+      ];
       author.affiliations=arcCollabCleanAffiliations_(author.affiliations.concat(match.affiliations||[]));
       if(hasBase)author.metadataSources.push('PubMed');
       if(match.reviewStatus){author.reviewStatus=match.reviewStatus;reason='PubMed marks this as a collective or invalid author record.';}
-    }else author.reviewStatus='PUBMED_AUTHOR_MATCH_REVIEW';
-    if(hasBase&&crossrefAuthors.length!==pubmed.authors.length){author.reviewStatus='PUBMED_AUTHOR_LIST_REVIEW';reason='The two sources have different author counts; verify the author list.';}
-    if(pubmed.corrections.length||pubmed.publicationNotice){author.reviewStatus='PUBMED_CORRECTION_REVIEW';reason='PubMed links a correction/retraction or identifies a publication notice. Verify affiliations before adding overseas results.';}
+    }else if(conflict)author.reviewStatus='PUBMED_AUTHOR_MATCH_REVIEW';
+    if(requiresReview){author.reviewStatus='PUBMED_CORRECTION_REVIEW';reason='PubMed reports a notice that requires verification before adding overseas results.';}
     if(reason)author.reviewReason=reason;
     return author;
   });
 }
+function arcCollabIsCorrectionTitle_(title) {
+  return /^(?:(?:author|publisher)\s+)?(?:correction|erratum|corrigendum)(?:\s+to)?\s*[:：]/i.test(arcCollabText_(title));
+}
+function arcCollabPubMedNotice_(pub,ctx) {
+  var types=pub.publicationTypes||[], links=pub.corrections||[];
+  if(types.some(function(type){return /retract|expression of concern/i.test(type);})||
+      links.some(function(link){return /^(?:Retraction|ExpressionOfConcern)/.test(link.type);})||
+      /^(?:retraction|expression of concern)\b/i.test(pub.title||''))return 'REVIEW';
+  if(types.indexOf('Published Erratum')>=0||links.some(function(link){return link.type==='ErratumFor';})||
+      arcCollabIsCorrectionTitle_(pub.title))return 'SKIP';
+  if(pub.publicationNotice||links.some(function(link){return link.type==='UpdateIn';}))return 'REVIEW';
+  var errata=links.filter(function(link){return link.type==='ErratumIn';});
+  if(!errata.length)return '';
+  if(!ctx.pubmedNoticeByPmid){
+    ctx.pubmedNoticeByPmid=Object.create(null);
+    Object.keys(ctx.cache||{}).forEach(function(key){
+      var entry=ctx.cache[key];
+      if(entry.kind==='PUBMED_RECORD'&&entry.status==='OK'&&entry.data&&entry.data.pmid)
+        ctx.pubmedNoticeByPmid[entry.data.pmid]=entry.data.title||'';
+    });
+  }
+  return errata.some(function(link){
+    var title=ctx.pubmedNoticeByPmid[link.pmid]||'';
+    return /(?:correction|erratum|corrigendum)\s+(?:of|to|in)\s+(?:the\s+)?(?:author(?:s|ship| affiliations?| names?| list)?|affiliations?)\b/i.test(title);
+  })?'REVIEW':'LINKED_ERRATUM';
+}
+
+function arcCollabCachedPubMed_(doi,ctx) {
+  if(!ctx.pubMedByDoi){
+    ctx.pubMedByDoi=new Map();
+    Object.values(ctx.cache||{}).forEach(function(entry){
+      if(entry.kind!=='PUBMED_RECORD'||entry.status!=='OK'||!entry.data)return;
+      var key=arcCollabDoi_(entry.data.doi),older=ctx.pubMedByDoi.get(key);
+      if(key&&(!older||entry.fetchedAt>older.fetchedAt))ctx.pubMedByDoi.set(key,entry);
+    });
+  }
+  return ctx.pubMedByDoi.get(doi)||null;
+}
+
 function arcCollabEnrichedPaper_(job,ctx) {
   var memoKey=JSON.stringify([job.doi,job.pmids||[]]);
   if(ctx.enriched[memoKey])return ctx.enriched[memoKey];
   var base=arcCollabPaper_(job.doi,ctx),urls=['https://api.crossref.org/works/'+encodeURIComponent(job.doi)];
   var result={status:base.status,data:base.data?JSON.parse(JSON.stringify(base.data)):null,error:base.error,
     fetchedAt:base.fetchedAt,stale:base.stale,sourceUrls:urls,notices:[]};
+  var baseAuthors=result.data?result.data.authors:[];
+  baseAuthors.forEach(function(author){
+    author.metadataSources=['Crossref'];author.sourceUrls=urls.slice();
+    author.affiliations=arcCollabCleanAffiliations_(author.affiliations||[]);
+  });
+  if(arcCollabIsCorrectionTitle_(job.title)||arcCollabIsCorrectionTitle_(result.data&&result.data.title)){
+    result.skipCorrection=true;
+    result.notices.push({status:'CORRECTION_SKIPPED',reason:'This DOI is a correction notice. Count collaboration under the original paper DOI.'});
+    return ctx.enriched[memoKey]=result;
+  }
   if(!ctx.cfg.enablePubMed)return ctx.enriched[memoKey]=result;
-  var extra=arcCollabPubMed_(job,ctx);
+  var baseSufficient=baseAuthors.length>0&&baseAuthors.every(function(author){
+    return author.affiliations.some(function(aff){return arcCollabJapanHint_(aff.name);})||
+      author.affiliations.length>0&&author.affiliations.every(function(aff){
+        return !aff.rorIds.length&&(arcCollabCountryOnlyAffiliations_(aff.name,'PAPER_ADDRESS_COUNTRY_ONLY').length>0||
+          arcCollabPreviouslyVerifiedInstitution_(aff.name,ctx));
+      });
+  });
+  // Reuse already validated PubMed evidence, including notices or Japan affiliations.
+  // A new PubMed request is needed only if Crossref did not supply sufficient country evidence.
+  var extra=baseSufficient?arcCollabCachedPubMed_(job.doi,ctx):arcCollabPubMed_(job,ctx);
+  if(!extra)return ctx.enriched[memoKey]=result;
   if(extra.data){
     var pub=extra.data;urls.push('https://pubmed.ncbi.nlm.nih.gov/'+pub.pmid+'/');
+    var notice=arcCollabPubMedNotice_(pub,ctx);
+    if(notice==='SKIP'){
+      result.skipCorrection=true;
+      result.notices.push({status:'PUBMED_ERRATUM_SKIPPED',reason:'This DOI is a correction notice. Count collaboration under the original paper DOI.'});
+      result.fetchedAt=extra.fetchedAt;
+      return ctx.enriched[memoKey]=result;
+    }
     if(!result.data)result.data={doi:job.doi,title:pub.title,journal:pub.journal,authors:[]};
-    result.data.authors=arcCollabMergePubMedAuthors_(result.data.authors,pub);
+    if(baseAuthors.length&&baseAuthors.length!==pub.authors.length)
+      result.notices.push({status:'PUBMED_AUTHOR_LIST_DIFFERENCE',
+        reason:'The DOI matches, but author counts differ. Available author-level evidence is evaluated individually.'});
+    result.data.authors=arcCollabMergePubMedAuthors_(result.data.authors,pub,notice==='REVIEW');
     result.data.authors.forEach(function(author){author.sourceUrls=author.metadataSources.indexOf('Crossref')>=0?urls.slice():[urls[1]];});
     result.status='OK';result.stale=!!(base.stale||extra.stale);result.fetchedAt=extra.fetchedAt;
-    if(pub.corrections.length||pub.publicationNotice)result.notices.push({status:'PUBMED_CORRECTION_NOTICE',
-      reason:'PubMed lists a correction/retraction or publication notice; affected overseas candidates require review.'});
+    if(notice==='REVIEW')result.notices.push({status:'PUBMED_CORRECTION_NOTICE',
+      reason:'PubMed reports a notice that requires verification before adding overseas results.'});
   }else {
     var notIndexed=extra.status==='PUBMED_NOT_FOUND';
     result.notices.push({status:notIndexed?'PUBMED_NOT_INDEXED':/PENDING/.test(extra.status)?'PENDING_PUBMED':'PUBMED_LOOKUP_REVIEW',
       reason:extra.error||extra.status});
-    if(result.data){
-      result.data.authors.forEach(function(author){
-        author.metadataSources=['Crossref'];author.sourceUrls=urls.slice();
-        if(!notIndexed){author.reviewStatus=/PENDING/.test(extra.status)?'PENDING_PUBMED':'PUBMED_LOOKUP_REVIEW';author.reviewReason=extra.error||extra.status;}
-      });
-    }else {result.status=/PENDING/.test(extra.status)?'PENDING_PUBMED':extra.status;result.error=extra.error||extra.status;}
+    if(!baseAuthors.length){result.status=/PENDING/.test(extra.status)?'PENDING_PUBMED':extra.status;result.error=extra.error||extra.status;}
   }
   return ctx.enriched[memoKey]=result;
 }
@@ -594,8 +735,9 @@ function arcCollabMarkSavedReviews_(ss,cfg,ctx) {
   if(!sheet)return 0;
   Object.keys(ctx.savedReviewRows).forEach(function(rowNumber){
     var row=ctx.savedRows[Number(rowNumber)-2];
-    if(row[15]==='REVIEW_REQUIRED_PUBMED')return;
-    sheet.getRange(Number(rowNumber),16,1,1).setValues([['REVIEW_REQUIRED_PUBMED']]);count++;
+    var status=ctx.savedReviewRows[rowNumber]===true?'REVIEW_REQUIRED_PUBMED':ctx.savedReviewRows[rowNumber];
+    if(row[15]===status)return;
+    sheet.getRange(Number(rowNumber),16,1,1).setValues([[status]]);count++;
   });
   return count;
 }
@@ -624,10 +766,235 @@ function arcCollabMultiInstitution_(text) {
   var tokens=text.match(/\b(?:universit(?:y|ies)|universit[aä]t|universit[eé]|institute|institution|college|hospital|academy)\b|大学|研究所|学院|病院/gi)||[];
   return tokens.length>1;
 }
+function arcCollabRegionName_(code) {
+  return typeof Intl!=='undefined'&&typeof Intl.DisplayNames==='function'?
+    new Intl.DisplayNames(['en'],{type:'region'}).of(code):code;
+}
+var ARC_COLLAB_REGION_NAMES_;
+function arcCollabCountryCodeFromName_(name) {
+  if(!ARC_COLLAB_REGION_NAMES_){
+    ARC_COLLAB_REGION_NAMES_=Object.assign(Object.create(null),{
+      china:'CN','pr china':'CN','p r china':'CN','people\'s republic of china':'CN',
+      india:'IN',japan:'JP',philippines:'PH',usa:'US','u s a':'US',uk:'GB','u k':'GB'
+    });
+    if(typeof Intl!=='undefined'&&typeof Intl.DisplayNames==='function'){
+      var names=new Intl.DisplayNames(['en'],{type:'region',fallback:'none'});
+      for(var a=65;a<=90;a++)for(var b=65;b<=90;b++){
+        var label=names.of(String.fromCharCode(a,b));
+        if(label)ARC_COLLAB_REGION_NAMES_[arcCollabPersonKey_(label)]=String.fromCharCode(a,b);
+      }
+    }
+  }
+  return ARC_COLLAB_REGION_NAMES_[arcCollabPersonKey_(name)]||'';
+}
+function arcCollabParsePaperAddress_(aff) {
+  if(aff.rorIds.length)return null;
+  var cleaned=aff.name.replace(/\s*\.?\s*Electronic address:\s*[^\s,;]+\.?\s*$/i,'');
+  if(/[;；\n]/.test(cleaned))return null;
+  var parts=cleaned.split(',').map(arcCollabText_).filter(Boolean);
+  var tail=parts[parts.length-1]||'';
+  var postalPrefix=tail.match(/^\d{4,8}\s+/);
+  var countryPart=tail.replace(/^\d{4,8}\s+/,'').replace(/\.$/,'');
+  var code=parts.length>1?arcCollabCountryCodeFromName_(countryPart):'';
+  if(code){
+    parts.pop();
+    if(postalPrefix)parts.push(postalPrefix[0].trim());
+  }
+  var unit=/^(?:college|school|faculty|department|(?:[\w-]+\s+)*laboratory)\s+(?:of|for)\s+/i;
+  var first=0;
+  while(first<parts.length&&unit.test(parts[first])&&
+        !/\b(?:university|institute|hospital|academy)\b/i.test(parts[first])){
+    var lab=/\blaboratory\b/i.test(parts[first]);
+    first++;
+    if(lab&&/^Fujian Province University$/i.test(parts[first]||''))first++;
+  }
+  // A department name can contain a comma before its final "and ..." component.
+  if(first===1&&/^department\s+of\s+/i.test(parts[0])&&
+      /^[\p{L} -]+\s+and\s+[\p{L} -]+$/iu.test(parts[first]||'')&&
+      !/\b(?:university|institute|hospital|academy|college|center|centre|laboratory)\b/i.test(parts[first])&&
+      /\buniversity\b/i.test(parts[first+1]||''))first++;
+  var name=parts[first]||'';
+  var org=/\b(?:university|institute|institution|centre|center|college|hospital|academy|laboratory|bureau|company|park|reserve|garden)\b/i;
+  if(!org.test(name)||arcCollabMultiInstitution_(name)||
+      /\b(?:university|institute|institution|hospital|academy|laboratory|ministry)\b/i.test(parts.slice(first+1).join(' ')))return null;
+  if(first>0&&!/\buniversity\b/i.test(name))return null;
+  var addressKey=arcCollabPersonKey_(parts.slice(first+1).join(' '));
+  if(code&&!addressKey)return null;
+  return {name:name,orgKey:arcCollabPersonKey_(name),addressKey:addressKey,code:code,
+    raw:aff.originalName||aff.name};
+}
+
+function arcCollabExplicitCountry_(address) {
+  var text=arcCollabText_(address).replace(/\s*\.?\s*Electronic address:\s*[^\s,;]+\.?\s*$/i,'');
+  var fields=text.split(/[,，]/).map(arcCollabText_).filter(Boolean);
+  var tail=(fields[fields.length-1]||'').replace(/^\d{4,8}\s+/,'').replace(/\.$/,'');
+  var code=fields.length>1?arcCollabCountryCodeFromName_(tail):'';
+  if(code){
+    // A second explicit country before the end makes the address scope uncertain.
+    var conflicting=fields.slice(1,-1).some(function(part){
+      var other=arcCollabCountryCodeFromName_(part.replace(/\.$/,''));
+      return other&&other!==code;
+    });
+    return conflicting?'':code;
+  }
+  // Some sources omit the commas between the institution, city and country.
+  var match=/^.*\b(?:university|college|institution|institute|academy|hospital|laboratory|center|centre)\b[,\s]+([^,，]+)$/i.exec(text);
+  if(!match)return '';
+  var words=match[1].trim().replace(/\.$/,'').split(/\s+/);
+  for(var length=Math.min(6,words.length-1);length>0;length--){
+    code=arcCollabCountryCodeFromName_(words.slice(-length).join(' '));
+    if(code&&arcCollabHasAddressLocality_(words.slice(0,-length),code))return code;
+  }
+  return '';
+}
+
+function arcCollabHasAddressLocality_(words,countryCode) {
+  var locality=words.join(' ');
+  if(!/^[\p{L}\d .’'-]+$/u.test(locality))return false;
+  if(!/^(?:of|for|and|at|in|press|system|network)\b/i.test(locality))return true;
+  if(!/^of$/i.test(words[0]))return false;
+  // In "... University of the Philippines Diliman Quezon City Philippines",
+  // the first Philippines belongs to the name; Diliman Quezon City separates it from the address country.
+  var nameStart=/^the$/i.test(words[1]||'')?2:1;
+  for(var end=nameStart+1;end<words.length&&end<=nameStart+6;end++){
+    if(arcCollabCountryCodeFromName_(words.slice(nameStart,end).join(' '))!==countryCode)continue;
+    var place=words.slice(end).join(' ');
+    if(!/^(?:of|for|and|at|in|press|system|network)\b/i.test(place)&&
+       !/^(?:city|district|campus|branch|region|state|province)$/i.test(place))return true;
+  }
+  return false;
+}
+
+function arcCollabCountryOnlyAffiliations_(raw,method) {
+  var parts=arcCollabText_(raw).split(/[;；\r\n|]|\s+\/\s+/).map(arcCollabText_).filter(Boolean);
+  var evidence=parts.map(function(part){return {code:arcCollabExplicitCountry_(part),raw:part};});
+  if(evidence.some(function(item){return !item.code;}))return [];
+  return evidence.map(function(item){
+    return {name:arcCollabReportedInstitution_(item.raw),country:arcCollabRegionName_(item.code),
+      code:item.code,raw:item.raw,ror:'',method:method};
+  });
+}
+
+function arcCollabReportedInstitution_(raw) {
+  var source=arcCollabText_(raw).replace(/^\d{1,2}\s+/,'')
+    .replace(/\s*\.?\s*Electronic address:\s*[^\s,;]+\.?\s*$/i,'');
+  var fields=source.split(/[,，]/).map(arcCollabText_).filter(Boolean);
+  var organization=/\b(?:university|college|institution|institute|academy|hospital|laboratory|center|centre|company|corporation|ministry|research station|survey|co|ltd|inc|corp)\b/i;
+  if(fields.length>1){
+    for(var i=fields.length-1;i>=0;i--){
+      var part=fields[i];
+      if(organization.test(part)&&!/\b(?:street|road|district|avenue|building|zip|postcode)\b/i.test(part))
+        return fields.slice(0,i+1).join(', ').replace(/\.$/,'');
+    }
+  }
+  var flat=/^(.+\b(?:university|college|institution|institute|academy|hospital|laboratory|center|centre))\s+[^,，]+$/i.exec(source);
+  return flat?flat[1]:source;
+}
+
+function arcCollabCountryAddressFallback_(aff,result) {
+  if(aff.rorIds.length||result.status==='OVERSEAS'||result.status==='JAPAN')return result;
+  var countries=arcCollabCountryOnlyAffiliations_(aff.originalName||aff.name,'PAPER_ADDRESS_COUNTRY_ONLY');
+  if(countries.some(function(item){return item.code==='JP';}))return {status:'JAPAN'};
+  return countries.length?{status:'OVERSEAS',affiliations:countries}:result;
+}
+
+function arcCollabConsolidateAffiliations_(affiliations) {
+  var seen=new Map();
+  affiliations.forEach(function(item){
+    var key=JSON.stringify([item.ror||arcCollabPersonKey_(item.name),item.code]);
+    var previous=seen.get(key);
+    if(!previous)seen.set(key,Object.assign({},item));
+    else if(item.name===ARC_COLLAB_PENDING_INSTITUTION_){
+      previous.raw=arcCollabUnique_(previous.raw.split('\n').concat(item.raw.split('\n'))).join('\n');
+    }
+  });
+  return Array.from(seen.values());
+}
+
+function arcCollabAssessPaperAddresses_(affiliations,ctx) {
+  var expanded=[];
+  affiliations.forEach(function(aff){
+    var parts=aff.name.split(/[;；\n]/).map(arcCollabText_).filter(Boolean);
+    var separate=parts.map(function(name){return {name:name,rorIds:[]};});
+    if(!aff.rorIds.length&&parts.length>1&&separate.every(function(item){
+      var parsed=arcCollabParsePaperAddress_(item);
+      return parsed&&parsed.code;
+    }))expanded=expanded.concat(separate);
+    else expanded.push(aff);
+  });
+  var addresses=expanded.map(arcCollabParsePaperAddress_);
+  return expanded.map(function(aff,index){
+    var address=addresses[index];
+    if((!address||!address.code)&&!aff.rorIds.length){
+      // Crossref may omit the commas that PubMed retains in the same address.
+      var rawKey=arcCollabPersonKey_(aff.name);
+      var formatted=addresses.filter(function(other,j){
+        return other&&other.code&&arcCollabPersonKey_(expanded[j].name)===rawKey;
+      })[0];
+      if(formatted)address=Object.assign({},formatted,{raw:aff.originalName||aff.name});
+    }
+    if(!address)return arcCollabCountryAddressFallback_(aff,arcCollabAffiliation_(aff,ctx));
+    var matching=addresses.filter(function(other){
+      return other&&other.code&&other.orgKey===address.orgKey&&
+        (!address.addressKey||address.addressKey===other.addressKey);
+    });
+    var codes=arcCollabUnique_(matching.map(function(other){return other.code;}));
+    if(codes.length>1)return {status:'REVIEW',countryConflict:true,reason:'The same institution address lists conflicting countries.'};
+    if(!codes.length)return arcCollabCountryAddressFallback_(aff,arcCollabAffiliation_(aff,ctx));
+    var code=codes[0];
+    if(code==='JP')return {status:'JAPAN'};
+    return {status:'OVERSEAS',affiliation:{name:address.name,country:arcCollabRegionName_(code),
+      code:code,ror:'',raw:arcCollabUnique_([address.raw].concat(matching.map(function(other){return other.raw;}))).join('\n'),
+      method:'PAPER_ADDRESS_COUNTRY'}};
+  });
+}
+function arcCollabMergeUniversitySubunits_(affiliations) {
+  var groups=Object.create(null);
+  var candidates=affiliations.map(function(aff){
+    if(aff.rorIds.length)return null;
+    var address=aff.name.replace(/\s*\.?\s*Electronic address:\s*[^\s,;]+\.?\s*$/i,'').trim();
+    if(/[;；\n]/.test(address))return null;
+    var parts=address.split(',').map(arcCollabText_).filter(Boolean);
+    var unit=parts[0]||'';
+    var lab=/^(?:[\w-]+\s+)*laboratory\s+(?:of|for)\s+/i.test(unit);
+    if(!lab&&!/^(?:college|school|faculty|department)\s+of\s+/i.test(unit))return null;
+    if(arcCollabMultiInstitution_(unit)||/\b(?:university|institute|institution|hospital|academy)\b/i.test(unit))return null;
+    var index=1;
+    // This phrase in the published lab name describes its provincial programme.
+    if(lab&&/^Fujian Province University$/i.test(parts[index]||''))index++;
+    var university=parts[index]||'';
+    if(parts.length!==index+3||!/\bUniversity\s*$/i.test(university)||
+        arcCollabMultiInstitution_(university))return null;
+    var city=parts[index+1],country=parts[index+2].replace(/\.$/,'');
+    if(!/^[\p{L} .'-]+\s+\d{4,8}$/u.test(city)||!arcCollabCountryCodeFromName_(country))return null;
+    var name=[university,city,country].join(', '),key=arcCollabPersonKey_(name);
+    var group=groups[key]||(groups[key]={name:name,units:[],originals:[],emitted:false});
+    group.units.push(arcCollabPersonKey_(unit));
+    group.originals.push(aff.name);
+    return group;
+  });
+  var merged=[];
+  affiliations.forEach(function(aff,index){
+    var group=candidates[index];
+    if(!group||arcCollabUnique_(group.units).length<2){merged.push(aff);return;}
+    if(group.emitted)return;
+    group.emitted=true;
+    merged.push({name:group.name,originalName:arcCollabUnique_(group.originals).join('\n'),rorIds:[]});
+  });
+  return merged;
+}
 function arcCollabAffiliation_(aff,ctx) {
   if(arcCollabJapanHint_(aff.name))return {status:'JAPAN',reason:'Japanese affiliation found in paper metadata.'};
   if(aff.rorIds.length>1)return {status:'REVIEW',reason:'Multiple ROR organizations in one affiliation require separation.'};
   if(!aff.name&&!aff.rorIds.length)return {status:'REVIEW',reason:'Empty affiliation record.'};
+  var known=aff.rorIds.length?null:arcCollabPreviouslyVerifiedInstitution_(aff.name,ctx);
+  if(known){
+    var explicit=arcCollabExplicitCountry_(aff.name);
+    if(!explicit||explicit===known.code){
+      if(known.code==='JP')return {status:'JAPAN',reason:'A previously verified institution is in Japan.'};
+      return {status:'OVERSEAS',affiliation:Object.assign({},known,{raw:aff.originalName||aff.name,method:'ROR_REUSED'})};
+    }
+  }
   // The chosen match for a compound string may identify only one of its institutions.
   if(arcCollabMultiInstitution_(aff.name))return {status:'REVIEW',reason:'Affiliation text may contain multiple institutions; manual separation is needed.'};
   var id=aff.rorIds[0]||'',key=id?'id:'+id:'aff:'+aff.name;
@@ -642,26 +1009,80 @@ function arcCollabAffiliation_(aff,ctx) {
   },ctx);
   if(!response.data)return {status:/PENDING/.test(response.status)?'PENDING':'REVIEW',reason:response.status};
   var org=response.data.organization;
-  if(!org)return {status:'REVIEW',reason:'ROR did not return one chosen organization match.'};
+  if(!org)return {status:'REVIEW',method:response.data.method,reason:'ROR did not return one chosen organization match.'};
   if(org.countries.some(function(c){return c.code==='JP';}))return {status:'JAPAN',reason:'ROR identifies an affiliation in Japan.'};
   if(org.countries.length!==1)return {status:'REVIEW',reason:'Organization location is missing or spans multiple countries.'};
   if(!org.name)return {status:'REVIEW',reason:'Organization has no usable name.'};
   return {status:'OVERSEAS',stale:response.stale,affiliation:{name:org.name,country:org.countries[0].name,
-    code:org.countries[0].code,ror:org.id,raw:aff.name||org.name,method:response.data.method}};
+    code:org.countries[0].code,ror:org.id,raw:aff.originalName||aff.name||org.name,method:response.data.method}};
+}
+
+function arcCollabPreviouslyVerifiedInstitution_(name,ctx) {
+  function key(text){
+    var normalized=arcCollabPersonKey_(arcCollabText_(text).replace(/\s*\([A-Z][A-Z0-9-]{1,14}\)\s*\.?$/,''))
+      .replace(/\bthe\b/g,' ').replace(/\s+/g,' ').trim();
+    return normalized.length>=16&&normalized.split(' ').length>=3?normalized:'';
+  }
+  var lookup=key(name);
+  if(!lookup)return null;
+  if(!ctx.verifiedInstitutions){
+    var aliases=new Map();
+    function add(label,item){
+      var alias=key(label);
+      if(!alias||!item.ror||!item.name||!/^[A-Z]{2}$/.test(item.code))return;
+      if(!aliases.has(alias))aliases.set(alias,new Map());
+      aliases.get(alias).set(item.ror+'|'+item.code,item);
+    }
+    (ctx.savedRows||[]).forEach(function(row){
+      if(!/^OVERSEAS_REPORTED(?:_STALE)?$/.test(arcCollabText_(row[15])))return;
+      var countryCode=arcCollabText_(row[6]).toUpperCase();
+      add(row[4],{name:arcCollabText_(row[4]),country:arcCollabText_(row[5]),code:countryCode,ror:arcCollabRorId_(row[8])});
+    });
+    Object.values(ctx.cache||{}).forEach(function(entry){
+      var org=entry.kind==='ROR'&&entry.status==='OK'&&entry.data&&entry.data.organization;
+      if(!org||org.countries.length!==1||(org.status&&org.status!=='active'))return;
+      var country=org.countries[0];
+      [org.name].concat(org.names||[]).forEach(function(label){
+        add(label,{name:org.name,country:country.name,code:country.code,ror:arcCollabRorId_(org.id)});
+      });
+    });
+    ctx.verifiedInstitutions=aliases;
+  }
+  var matches=ctx.verifiedInstitutions.get(lookup);
+  return matches&&matches.size===1?matches.values().next().value:null;
 }
 function arcCollabAuthor_(author,ctx) {
+  var assessed=arcCollabAssessAuthorAffiliations_(author,ctx);
+  if(assessed.countryConflict||!author.affiliationSources||!/^(?:AFFILIATION_REVIEW|PENDING_ROR)$/.test(assessed.status))
+    return assessed;
+  // The combined record may include incomplete extra text. Accept a complete source for the
+  // matched author after checking all combined evidence for a Japanese country or a conflict.
+  for(var i=0;i<author.affiliationSources.length;i++){
+    var source=author.affiliationSources[i];
+    var single=arcCollabAssessAuthorAffiliations_(Object.assign({},author,{affiliations:source.affiliations}),ctx);
+    if(single.status==='EXCLUDED_JAPAN')return single;
+    if(single.status==='OVERSEAS_REPORTED'){
+      single.metadataSources=[source.name];
+      return single;
+    }
+  }
+  return assessed;
+}
+
+function arcCollabAssessAuthorAffiliations_(author,ctx) {
   if(author.affiliations.some(function(a){return arcCollabJapanHint_(a.name);}))
     return {status:'EXCLUDED_JAPAN',reason:'At least one Japanese affiliation is reported; the whole author is excluded on this paper.'};
   if(author.reviewStatus)return {status:author.reviewStatus,reason:author.reviewReason||'Author metadata needs review.'};
   if(!author.affiliations.length)return {status:'MISSING_AFFILIATIONS',reason:'No usable author affiliation is provided by the available metadata sources.'};
-  var results=author.affiliations.map(function(aff){return arcCollabAffiliation_(aff,ctx);});
+  var affiliationsToAssess=arcCollabMergeUniversitySubunits_(author.affiliations);
+  var results=arcCollabAssessPaperAddresses_(affiliationsToAssess,ctx);
   if(results.some(function(r){return r.status==='JAPAN';}))return {status:'EXCLUDED_JAPAN',reason:'At least one Japanese affiliation is reported; all this author\'s institutions are excluded on this paper.'};
+  if(results.some(function(r){return r.countryConflict;}))
+    return {status:'AFFILIATION_REVIEW',countryConflict:true,reason:'The same institution address lists conflicting countries.'};
   if(results.some(function(r){return r.status==='PENDING';}))return {status:'PENDING_ROR',reason:'Institution queries remain pending. Rerun to continue.'};
   var unresolved=results.filter(function(r){return r.status!=='OVERSEAS';});
   if(unresolved.length)return {status:'AFFILIATION_REVIEW',reason:arcCollabUnique_(unresolved.map(function(r){return r.reason;})).join(' ')};
-  var seen=Object.create(null),affiliations=results.map(function(r){return r.affiliation;}).filter(function(a){
-    var key=JSON.stringify([a.ror,a.code]);if(seen[key])return false;seen[key]=true;return true;
-  });
+  var affiliations=arcCollabConsolidateAffiliations_(results.flatMap(function(r){return r.affiliations||[r.affiliation];}));
   return {status:'OVERSEAS_REPORTED',affiliations:affiliations,stale:results.some(function(r){return r.stale;})};
 }
 
@@ -689,10 +1110,13 @@ function arcCollabPrepareLayouts_(ss,cfg) {
     spec.sheet.getRange(1,1,1,spec.headers.length).setValues([spec.headers]);
   });
 }
-function arcCollabValidateOutput_(sheet,headers) {
+function arcCollabValidateOutput_(sheet,headers,previousHeaders) {
   if(!sheet||!sheet.getLastRow())return;
-  var existing=sheet.getRange(1,1,1,Math.max(headers.length,sheet.getLastColumn())).getValues()[0];
-  if(existing.length!==headers.length||existing.some(function(h,i){return arcCollabText_(h)!==headers[i];}))
+  var existing=sheet.getRange(1,1,1,sheet.getLastColumn()).getValues()[0].map(arcCollabText_);
+  function matches(expected){
+    return expected&&expected.length===existing.length&&expected.every(function(h,i){return h===existing[i];});
+  }
+  if(!matches(headers)&&!matches(previousHeaders))
     throw Error('Existing '+sheet.getName()+' has a different layout. Rename that tab or use another configured output name.');
 }
 function arcCollabSafeCell_(value) {
@@ -708,10 +1132,10 @@ function arcCollabUniqueChecks_(rows) {
     if(seen[key])return false;seen[key]=true;return true;
   });
 }
-function arcCollabResultKeys_(row) {
+function arcCollabResultKeys_(row,useInstitutionName) {
   var member=arcCollabText_(row[1]),doi=arcCollabDoi_(row[12]);
   var name=arcCollabPersonKey_(row[2]),position=arcCollabText_(row[17]);
-  var institution=arcCollabRorId_(row[8])||arcCollabPersonKey_(row[4]);
+  var institution=(!useInstitutionName&&arcCollabRorId_(row[8]))||arcCollabPersonKey_(row[4]);
   if(!member||!doi||!name||!institution)throw Error('A Collaboration row is missing its member, DOI, author or institution key.');
   var base=[member,doi,institution,arcCollabText_(row[6]).toUpperCase()];
   var keys=[JSON.stringify(base.concat(['name',name,position]))],orcid=arcCollabOrcid_(row[3]);
@@ -724,19 +1148,29 @@ function arcCollabAppendResults_(ss,cfg,candidates,memberOrder,note) {
   arcCollabValidateOutput_(sheet,headers);
   if(!sheet.getLastRow())sheet.getRange(1,1,1,headers.length).setValues([headers]);
   var last=sheet.getLastRow(),stored=last>1?sheet.getRange(2,1,last-1,headers.length).getValues():[];
-  var old=[],seen=Object.create(null),fresh=[],totals=Object.create(null),byMember=Object.create(null);
+  var old=[],seen=Object.create(null),fresh=[],rawFresh=[],totals=Object.create(null),byMember=Object.create(null);
+  var namesWithRor=Object.create(null),namesWithoutRor=Object.create(null);
+  function remember(row,keys){
+    keys.forEach(function(key){seen[key]=true;});
+    var names=arcCollabRorId_(row[8])?namesWithRor:namesWithoutRor;
+    arcCollabResultKeys_(row,true).forEach(function(key){names[key]=true;});
+  }
   stored.forEach(function(row,index){
     if(row.every(function(v){return v===''||v===null;}))return;
-    arcCollabResultKeys_(row).forEach(function(key){seen[key]=true;});
+    remember(row,arcCollabResultKeys_(row));
     old.push({row:row,offset:index});totals[row[1]]=(totals[row[1]]||0)+1;
   });
   candidates.forEach(function(row){
     var keys=arcCollabResultKeys_(row);
     if(keys.some(function(key){return seen[key];}))return;
-    keys.forEach(function(key){seen[key]=true;});
+    // Match the same institution name across sources when one version lacks a ROR ID.
+    var alternate=arcCollabRorId_(row[8])?namesWithoutRor:namesWithRor;
+    if(arcCollabResultKeys_(row,true).some(function(key){return alternate[key];}))return;
+    remember(row,keys);
     // Validate all external values before inserting anything into the result body.
     var values=row.map(function(v){return typeof v==='number'?v:arcCollabSafeCell_(v);});
-    fresh.push(values);byMember[row[1]]=(byMember[row[1]]||0)+1;totals[row[1]]=(totals[row[1]]||0)+1;
+    fresh.push(values);rawFresh.push(row);
+    byMember[row[1]]=(byMember[row[1]]||0)+1;totals[row[1]]=(totals[row[1]]||0)+1;
   });
   function compare(a,b){
     var ar=memberOrder[a[1]],br=memberOrder[b[1]];
@@ -762,12 +1196,49 @@ function arcCollabAppendResults_(ss,cfg,candidates,memberOrder,note) {
   var total=old.length+fresh.length;
   if(fresh.length||!old.length)arcCollabFormat_(sheet,cfg.resultSheet,headers,total,note);
   else sheet.getRange(1,1).setNote(note);
-  return {existing:old.length,added:fresh.length,total:total,byMember:byMember,totals:totals};
+  var resultRows=old.map(function(item){return item.row;}).concat(rawFresh);
+  arcCollabSupersedeInstitutionPlaceholders_(sheet,resultRows);
+  return {existing:old.length,added:fresh.length,total:total,byMember:byMember,totals:totals,
+    rows:resultRows};
 }
-function arcCollabWrite_(ss,name,headers,rows,note) {
+
+function arcCollabSupersedeInstitutionPlaceholders_(sheet,rows) {
+  function confirmed(row){return /^OVERSEAS_REPORTED(?:_STALE)?$/.test(arcCollabText_(row[15]));}
+  function placeholderKey(row){
+    var copy=row.slice();copy[4]=ARC_COLLAB_PENDING_INSTITUTION_;copy[8]='';
+    return arcCollabResultKeys_(copy);
+  }
+  function addressKeys(row){return arcCollabUnique_(arcCollabText_(row[7]).split('\n').map(arcCollabPersonKey_));}
+  var pending=rows.filter(function(row){return row[4]===ARC_COLLAB_PENDING_INSTITUTION_&&confirmed(row);});
+  if(!pending.length)return;
+  var namedAddresses=new Map();
+  rows.forEach(function(row){
+    if(row[4]===ARC_COLLAB_PENDING_INSTITUTION_||!confirmed(row))return;
+    var addresses=addressKeys(row);
+    if(!addresses.length)return;
+    placeholderKey(row).forEach(function(key){
+      if(!namedAddresses.has(key))namedAddresses.set(key,new Set());
+      addresses.forEach(function(address){namedAddresses.get(key).add(address);});
+    });
+  });
+  function superseded(row){
+    if(row[4]!==ARC_COLLAB_PENDING_INSTITUTION_||!confirmed(row))return false;
+    var addresses=addressKeys(row);
+    return addresses.length>0&&placeholderKey(row).some(function(key){
+      var named=namedAddresses.get(key);
+      return named&&addresses.every(function(address){return named.has(address);});
+    });
+  }
+  if(!pending.some(superseded))return;
+  sheet.getRange(2,1,sheet.getLastRow()-1,ARC_COLLAB_RESULT_HEADERS_.length).getValues().forEach(function(row,index){
+    if(superseded(row))sheet.getRange(index+2,16).setValue('SUPERSEDED_INSTITUTION_LABEL');
+  });
+  pending.forEach(function(row){if(superseded(row))row[15]='SUPERSEDED_INSTITUTION_LABEL';});
+}
+function arcCollabWrite_(ss,name,headers,rows,note,previousHeaders) {
   var values=[headers].concat(rows).map(function(row){return row.map(function(v){return typeof v==='number'?v:arcCollabSafeCell_(v);});});
   var sheet=ss.getSheetByName(name)||ss.insertSheet(name),oldRows=sheet.getLastRow();
-  arcCollabValidateOutput_(sheet,headers);
+  arcCollabValidateOutput_(sheet,headers,previousHeaders);
   if(sheet.getMaxRows()<values.length)sheet.insertRowsAfter(sheet.getMaxRows(),values.length-sheet.getMaxRows());
   if(sheet.getMaxColumns()<headers.length)sheet.insertColumnsAfter(sheet.getMaxColumns(),headers.length-sheet.getMaxColumns());
   // One batch replaces the table; trailing old data is removed only after success.
@@ -789,7 +1260,12 @@ function arcCollabFormat_(sheet,name,headers,rowCount,note) {
     if(name===ARC_COLLAB_CONFIG.resultSheet){
       sheet.setColumnWidth(3,190);sheet.setColumnWidth(4,180);sheet.setColumnWidth(5,280);
       sheet.setColumnWidth(8,360);sheet.setColumnWidth(11,330);sheet.setColumnWidth(15,280);
-    }else {sheet.setColumnWidth(4,330);sheet.setColumnWidth(9,380);sheet.setColumnWidth(10,380);}
+    }else if(name===ARC_COLLAB_CONFIG.checkSheet){
+      sheet.setColumnWidth(4,330);sheet.setColumnWidth(9,380);sheet.setColumnWidth(10,380);
+    }else if(name===ARC_COLLAB_CONFIG.collaboratorSheet){
+      sheet.setColumnWidth(5,220);sheet.setColumnWidth(6,270);sheet.setColumnWidth(7,90);
+      sheet.setColumnWidth(8,200);sheet.setColumnWidth(9,380);sheet.setColumnWidth(10,250);
+    }
   }
   return sheet;
 }
@@ -800,4 +1276,318 @@ function arcCollabSaveCache_(ctx) {
   });
   var sheet=arcCollabWrite_(ctx.ss,ctx.cfg.cacheSheet,ARC_COLLAB_CACHE_HEADERS_,rows,'Internal public-metadata cache. No credentials.');
   if(!sheet.isSheetHidden())sheet.hideSheet();
+}
+
+/** Fill an identified author's missing affiliations using the exact paper DOI. */
+function arcCollabOpenAlexFallback_(job,paper,author,ctx) {
+  var doiPath=job.doi.split('/').map(encodeURIComponent).join('/');
+  var url='https://api.openalex.org/works/https://doi.org/'+doiPath;
+  var response=arcCollabFetch_('OPENALEX',job.doi,url,function(work){
+    if(!work||arcCollabDoi_(work.doi)!==job.doi)throw Error('ARC_COLLAB_OPENALEX_DOI_MISMATCH');
+    if(!/^https:\/\/openalex\.org\/W\d+$/.test(work.id)||!Array.isArray(work.authorships))
+      throw Error('ARC_COLLAB_OPENALEX_INVALID_WORK');
+    if(work.is_retracted)throw Error('ARC_COLLAB_OPENALEX_RETRACTED');
+    if(work.is_authors_truncated||work.authors_count>work.authorships.length)
+      throw Error('ARC_COLLAB_OPENALEX_AUTHOR_LIST_INCOMPLETE');
+    return {id:work.id,authors:work.authorships.map(arcCollabOpenAlexAuthorship_)};
+  },ctx);
+  var result={sourceUrl:response.data?response.data.id:url,
+    fetchedAt:response.fetchedAt,stale:!!response.stale};
+  if(!response.data){
+    var pending=/^PENDING_|^RATE_LIMITED$/.test(response.status);
+    result.status=pending?'PENDING_OPENALEX':response.status==='NOT_FOUND'?'MISSING_AFFILIATIONS':'OPENALEX_LOOKUP_REVIEW';
+    result.reason=response.error||response.status;
+    return result;
+  }
+  var matched=arcCollabOpenAlexMatch_(paper.authors,author,response.data.authors);
+  if(!matched){
+    result.status='OPENALEX_AUTHOR_MATCH_REVIEW';
+    result.reason='OpenAlex did not return a unique author identity with consistent ORCIDs.';
+    return result;
+  }
+  result.raw=matched.raw.join('\n');
+  if(matched.institutions.some(function(item){return item.code==='JP'||arcCollabJapanHint_(item.name);})||
+     matched.raw.some(arcCollabJapanHint_)){
+    result.status='EXCLUDED_JAPAN';
+    result.reason='OpenAlex reports a Japanese affiliation for this author on this paper.';
+    return result;
+  }
+  if(!matched.institutions.length&&!matched.raw.length){
+    result.status='MISSING_AFFILIATIONS';
+    result.reason='OpenAlex has no institution or affiliation text for this author.';
+    return result;
+  }
+  var affiliations=[],unresolved=false;
+  matched.institutions.forEach(function(item){
+    if(item.code){
+      affiliations.push({name:item.name||ARC_COLLAB_PENDING_INSTITUTION_,
+        country:arcCollabRegionName_(item.code),code:item.code,ror:item.ror,raw:item.raw,method:'OPENALEX'});
+      return;
+    }
+    var countries=arcCollabCountryOnlyAffiliations_(item.raw,'OPENALEX_ADDRESS_COUNTRY_ONLY');
+    if(!countries.length)unresolved=true;
+    affiliations=affiliations.concat(countries);
+  });
+  // Older cache entries keep the raw addresses for each mapped institution in a newline-separated field.
+  var unmapped=matched.unmappedRaw;
+  if(!unmapped){
+    var mapped=new Set(matched.institutions.flatMap(function(item){return item.raw.split('\n');}));
+    unmapped=matched.raw.filter(function(raw){return !mapped.has(raw);});
+  }
+  unmapped.forEach(function(raw){
+    var countries=arcCollabCountryOnlyAffiliations_(raw,'OPENALEX_ADDRESS_COUNTRY_ONLY');
+    if(!countries.length)unresolved=true;
+    affiliations=affiliations.concat(countries);
+  });
+  if(affiliations.some(function(item){return item.code==='JP';})){
+    result.status='EXCLUDED_JAPAN';
+    result.reason='OpenAlex reports a Japanese affiliation for this author on this paper.';
+    return result;
+  }
+  if(unresolved||!affiliations.length){
+    result.status='AFFILIATION_REVIEW';
+    result.reason='At least one OpenAlex affiliation has an unconfirmed country.';
+    return result;
+  }
+  result.affiliations=arcCollabConsolidateAffiliations_(affiliations);
+  result.status='OVERSEAS_REPORTED';
+  return result;
+}
+
+function arcCollabOpenAlexAuthorship_(authorship) {
+  var author=authorship.author||{};
+  var orcids=arcCollabUnique_([authorship.raw_orcid,author.orcid].map(arcCollabOrcid_));
+  var mappings=authorship.affiliations||[];
+  var raw=arcCollabUnique_((authorship.raw_affiliation_strings||[]).concat(
+    mappings.map(function(entry){return entry.raw_affiliation_string;})
+  ).map(arcCollabText_));
+  var mappedRaw=Object.create(null);
+  var institutions=(authorship.institutions||[]).map(function(item){
+    var code=arcCollabText_(item.country_code).toUpperCase();
+    var strings=arcCollabUnique_(mappings.filter(function(entry){
+      return item.id&&(entry.institution_ids||[]).indexOf(item.id)>=0;
+    }).map(function(entry){return arcCollabText_(entry.raw_affiliation_string);}));
+    strings.forEach(function(value){mappedRaw[value]=true;});
+    return {name:arcCollabText_(item.display_name),code:/^[A-Z]{2}$/.test(code)?code:'',
+      ror:arcCollabRorId_(item.ror),raw:strings.join('\n')};
+  });
+  return {names:arcCollabUnique_([authorship.raw_author_name,author.display_name].map(arcCollabPubMedNameKey_)),
+    orcids:orcids,raw:raw,institutions:institutions,unmappedRaw:raw.filter(function(value){return !mappedRaw[value];})};
+}
+
+function arcCollabOpenAlexMatch_(authors,author,openAlexAuthors) {
+  if(author.orcid){
+    var sameOrcid=openAlexAuthors.filter(function(item){return item.orcids.indexOf(author.orcid)>=0;});
+    if(sameOrcid.length){
+      return sameOrcid.length===1&&sameOrcid[0].orcids.length===1&&
+        authors.filter(function(item){return item.orcid===author.orcid;}).length===1?sameOrcid[0]:null;
+    }
+  }
+  var name=arcCollabPubMedNameKey_(author.name);
+  if(!name||authors.filter(function(item){return arcCollabPubMedNameKey_(item.name)===name;}).length!==1)return null;
+  var matches=openAlexAuthors.filter(function(item){return item.names.indexOf(name)>=0;});
+  if(matches.length!==1||matches[0].orcids.length>1||
+    (author.orcid&&matches[0].orcids.length&&matches[0].orcids[0]!==author.orcid))return null;
+  var matched=matches[0];
+  if(authors.some(function(item){return item!==author&&(
+    matched.names.indexOf(arcCollabPubMedNameKey_(item.name))>=0||
+    (item.orcid&&matched.orcids.indexOf(item.orcid)>=0));
+  }))return null;
+  return matched;
+}
+
+function arcCollabOpenAlexRetryDelay_(response) {
+  var reason='';
+  try{reason=JSON.parse(response.getContentText()).reason;}catch(e){}
+  if(reason==='daily_budget'){
+    var nextDay=new Date();
+    nextDay.setUTCHours(24,1,0,0);
+    return nextDay.getTime()-Date.now();
+  }
+  var headers=response.getAllHeaders();
+  var name=Object.keys(headers).find(function(key){return key.toLowerCase()==='retry-after';});
+  if(!name)return 15*60000;
+  var value=String(headers[name]).trim();
+  var milliseconds=/^\d+$/.test(value)?Number(value)*1000:Date.parse(value)-Date.now();
+  return Number.isFinite(milliseconds)?Math.max(1000,milliseconds):15*60000;
+}
+
+var ARC_COLLAB_SUMMARY_HEADERS_ = [
+  'Researcher','researchmap ID','Period Start','Period End','Total Papers',
+  'Internationally Coauthored Papers','International Coauthorship Rate',
+  'Unique International Collaborators','Provisional Collaborator Identities'
+];
+var ARC_COLLAB_PREVIOUS_COLLABORATOR_HEADERS_ = [
+  'Researcher','researchmap ID','Period Start','Period End','International Collaborator','ORCID',
+  'Papers with This Collaborator','Identity Basis'
+];
+var ARC_COLLAB_COLLABORATOR_HEADERS_ = [
+  'Researcher','researchmap ID','Period Start','Period End','International Collaborator','ORCID',
+  'Count','Affiliation Country / Region','Institutions Reported in Papers','Identity Basis'
+];
+
+function arcCollabWriteMetrics_(ss,cfg,input,rows,correctionDois) {
+  var tables=arcCollabMetrics_(input,rows,correctionDois);
+  var summary=arcCollabWrite_(ss,cfg.summarySheet,ARC_COLLAB_SUMMARY_HEADERS_,tables.summary,
+    'Coverage: papers with dates fully inside this period in published_papers. Total papers include records without a usable DOI. '+
+    'DOIs and researchmap record IDs are used to deduplicate papers. Known correction notices are excluded. '+
+    'International papers require at least one eligible result, including previously confirmed cached results. '+
+    'A confirmed overseas country is sufficient when the institution name is pending. '+
+    'The rate may be understated while metadata is incomplete. A blank rate means no papers in the denominator.');
+  if(tables.summary.length)summary.getRange(2,7,tables.summary.length,1).setNumberFormat('0.0%');
+  arcCollabWrite_(ss,cfg.collaboratorSheet,ARC_COLLAB_COLLABORATOR_HEADERS_,tables.collaborators,
+    'Count is the number of distinct papers shared with the researcher in this period. '+
+    'Countries and institutions are deduplicated from the affiliations in those papers. Each institution is listed under its country. '+
+    'Institution labels may quote the paper when a standardized organization match is unavailable. '+
+    'Matching uses ORCID where available. A normalized name alone is provisional. '+
+    'If a name is ambiguous, unresolved appearances are kept separate by paper or author position.',
+    ARC_COLLAB_PREVIOUS_COLLABORATOR_HEADERS_);
+}
+
+function arcCollabMetrics_(input,resultRows,correctionDois) {
+  var byMember=new Map(input.members.map(function(member){
+    return [member.id,{papers:[],searchable:new Set(),appearances:[]}];
+  }));
+  input.papers.forEach(function(paper){byMember.get(paper.memberId).papers.push(paper);});
+  input.jobs.forEach(function(job){
+    if(!correctionDois.has(job.doi))byMember.get(job.member.id).searchable.add(job.doi);
+  });
+  resultRows.forEach(function(row){
+    if(!/^OVERSEAS_REPORTED(?:_STALE)?$/.test(arcCollabText_(row[15])))return;
+    var member=byMember.get(arcCollabText_(row[1])),doi=arcCollabDoi_(row[12]);
+    if(!member||!member.searchable.has(doi))return;
+    var name=arcCollabText_(row[2]),nameKey=arcCollabPersonKey_(name);
+    if(!nameKey)return;
+    var countryCode=arcCollabText_(row[6]).toUpperCase();
+    var country=arcCollabText_(row[5])||(/^[A-Z]{2}$/.test(countryCode)?arcCollabRegionName_(countryCode):'');
+    member.appearances.push({doi:doi,name:name,nameKey:nameKey,orcid:arcCollabOrcid_(row[3]),
+      position:arcCollabText_(row[17]),country:country,countryCode:countryCode,institution:arcCollabText_(row[4])});
+  });
+  var summary=[],collaborators=[];
+  input.members.forEach(function(member){
+    var data=byMember.get(member.id);
+    var total=arcCollabMetricPaperCount_(data.papers,correctionDois);
+    var international=new Set(data.appearances.map(function(item){return item.doi;})).size;
+    var people=arcCollabMetricCollaborators_(data.appearances);
+    var provisional=people.filter(function(person){return person.basis!=='ORCID';}).length;
+    var prefix=[member.name,member.id,input.cutoff,input.today];
+    summary.push(prefix.concat([total,international,total?international/total:'',people.length,provisional]));
+    people.forEach(function(person){
+      var countries=Array.from(person.affiliations.values()).sort(function(a,b){return a.name.localeCompare(b.name);});
+      var countryNames=countries.map(function(country){return country.name;}).join(', ');
+      var institutions=countries.filter(function(country){return country.institutions.size;}).map(function(country){
+        var names=Array.from(country.institutions.values()).sort(function(a,b){return a.localeCompare(b);});
+        return country.name+' — '+names.join(' | ');
+      }).join('\n');
+      collaborators.push(prefix.concat([person.name,person.orcid,person.papers.size,countryNames,institutions,person.basis]));
+    });
+  });
+  return {summary:summary,collaborators:collaborators};
+}
+
+function arcCollabMetricPaperCount_(papers,correctionDois) {
+  var aliases=new Map(), countedDois=new Set();
+  papers.forEach(function(paper){
+    if(!paper.doi)return;
+    if(!correctionDois.has(paper.doi))countedDois.add(paper.doi);
+    paper.recordKeys.concat('fingerprint:'+paper.fingerprint).forEach(function(key){
+      if(!aliases.has(key))aliases.set(key,new Set());
+      aliases.get(key).add(paper.doi);
+    });
+  });
+  var groupsByAlias=new Map(),groups=new Set();
+  papers.filter(function(paper){return !paper.doi;}).forEach(function(paper){
+    var keys=paper.recordKeys.length?paper.recordKeys:['fingerprint:'+paper.fingerprint];
+    // Bridge duplicate records that carry different subsets of the same researchmap identifiers.
+    var existing=new Set(keys.map(function(key){return groupsByAlias.get(key);}).filter(Boolean));
+    var group=new Set(keys);
+    existing.forEach(function(old){
+      groups.delete(old);
+      old.forEach(function(key){group.add(key);});
+    });
+    group.forEach(function(key){groupsByAlias.set(key,group);});
+    groups.add(group);
+  });
+  var total=countedDois.size;
+  groups.forEach(function(group){
+    var linked=new Set();
+    group.forEach(function(key){(aliases.get(key)||[]).forEach(function(doi){linked.add(doi);});});
+    if(linked.size!==1)total++;
+  });
+  return total;
+}
+
+function arcCollabMetricCollaborators_(rows) {
+  var positionsByName=new Map();
+  rows.forEach(function(row){
+    if(!row.position)return;
+    var key=JSON.stringify([row.doi,row.nameKey]);
+    if(!positionsByName.has(key))positionsByName.set(key,new Set());
+    positionsByName.get(key).add(row.position);
+  });
+  var appearances=new Map();
+  rows.forEach(function(row){
+    var positions=positionsByName.get(JSON.stringify([row.doi,row.nameKey]));
+    var position=row.position||(positions&&positions.size===1?Array.from(positions)[0]:'');
+    // Position is the paper's author-list slot, shared across all institutions for that author.
+    var key=JSON.stringify([row.doi,position,position?'':row.nameKey]);
+    if(!appearances.has(key))appearances.set(key,{
+      doi:row.doi,name:row.name,names:new Set(),orcids:new Set(),affiliationRows:[]
+    });
+    var appearance=appearances.get(key);
+    appearance.names.add(row.nameKey);
+    if(row.orcid)appearance.orcids.add(row.orcid);
+    if(row.country||row.institution)appearance.affiliationRows.push(row);
+  });
+
+  var orcidsByName=new Map(), appearancesByPaperName=new Map();
+  appearances.forEach(function(appearance){
+    appearance.names.forEach(function(name){
+      if(!orcidsByName.has(name))orcidsByName.set(name,new Set());
+      appearance.orcids.forEach(function(orcid){orcidsByName.get(name).add(orcid);});
+      var key=JSON.stringify([appearance.doi,name]);
+      appearancesByPaperName.set(key,(appearancesByPaperName.get(key)||0)+1);
+    });
+  });
+  var ambiguousNames=new Set();
+  appearances.forEach(function(appearance){
+    appearance.names.forEach(function(name){
+      if(orcidsByName.get(name).size>1||appearancesByPaperName.get(JSON.stringify([appearance.doi,name]))>1)
+        ambiguousNames.add(name);
+    });
+  });
+
+  var people=new Map();
+  appearances.forEach(function(appearance,key){
+    var names=Array.from(appearance.names),name=names[0];
+    var ambiguous=names.length!==1||ambiguousNames.has(name)||appearance.orcids.size>1;
+    var sameNameOrcids=orcidsByName.get(name),orcid='';
+    if(appearance.orcids.size===1)orcid=Array.from(appearance.orcids)[0];
+    var identity=orcid?'orcid:'+orcid:ambiguous?'appearance:'+key:'name:'+name;
+    var basis=orcid?'ORCID':ambiguous?'Ambiguous identity — kept separate':'Normalized name — provisional';
+    // An exact name can connect a record to a known ORCID only if there is no conflicting identity.
+    if(!orcid&&!ambiguous&&sameNameOrcids.size===1){
+      identity='orcid:'+Array.from(sameNameOrcids)[0];
+      basis='ORCID plus normalized name — provisional links';
+    }
+    if(!people.has(identity))people.set(identity,{
+      name:appearance.name,orcid:orcid,basis:basis,papers:new Set(),affiliations:new Map()
+    });
+    var person=people.get(identity);
+    if(orcid&&!person.orcid){person.orcid=orcid;person.name=appearance.name;}
+    if(!orcid&&identity.indexOf('orcid:')===0)person.basis=basis;
+    person.papers.add(appearance.doi);
+    appearance.affiliationRows.forEach(function(row){
+      var country=row.country||'Unknown';
+      var countryKey=row.countryCode||arcCollabPersonKey_(country);
+      if(!person.affiliations.has(countryKey))person.affiliations.set(countryKey,{name:country,institutions:new Map()});
+      var group=person.affiliations.get(countryKey);
+      if(group.name===row.countryCode&&country!==row.countryCode)group.name=country;
+      var institutionKey=arcCollabPersonKey_(row.institution);
+      if(institutionKey&&!group.institutions.has(institutionKey))group.institutions.set(institutionKey,row.institution);
+    });
+  });
+  return Array.from(people.values()).sort(function(a,b){
+    return b.papers.size-a.papers.size||a.name.localeCompare(b.name)||a.orcid.localeCompare(b.orcid);
+  });
 }
