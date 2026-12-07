@@ -26,4 +26,5 @@ See [installation and operation](USAGE.md), [fields and counting rules](DATA_FOR
 
 Affiliations reflect what is reported for each paper. The analysis does not determine anyone's nationality, and missing author or affiliation metadata can understate the totals. Cross-paper identities inferred from names are marked as provisional.
 
-The v1.2 script was finalized on 2026-12-03 after offline regression checks against previously exported examples. Those checks are separate from executing the script in a live Google Sheet.
+The v1.2 script was finalized on 2026-12-07
+after offline regression checks against previously exported examples. Those checks are separate from executing the script in a live Google Sheet.
