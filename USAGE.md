@@ -1,36 +1,27 @@
-# Using V1
+# Using v1.3
 
-## Prepare the input
+## Upgrade from v1.2
 
-Use a Google spreadsheet containing populated `test` and `published_papers` tabs. The original researchmap importer can prepare these tabs. Alternatively, prepare equivalent data using the [required fields](DATA_FORMAT.md). This add-on does not itself fetch researchmap records or create the two input tabs.
+1. Open the spreadsheet that already has `test` and `published_papers`, then select **Extensions → Apps Script**.
+2. Replace the contents of the existing collaboration script with [`Collaboration.gs`](Collaboration.gs) and save. Keep a single copy of the collaboration module in the project. The `code_v1.1.gs` importer is included for new installations. An existing installation can keep its importer.
+3. Run `checkOverseasCollaborationInput` to validate the input and check the reporting dates. This function reads the sheet inputs without querying external metadata sources.
+4. Run `updateOverseasCollaborations`, or select **Social media → Update collaborations** from the spreadsheet if the menu is installed. Complete Google authorization if prompted.
 
-## Install and run
+The first successful v1.3 run extends the existing generated `Collaboration_Summary` layout with annual columns and creates the country, institution, and shared-collaborator tabs. Historical affiliation rows are retained in `Collaboration`. The current-period summaries use the reporting dates shown in `Period Start` and `Period End`.
 
-1. Open the target Google spreadsheet and select **Extensions → Apps Script**.
-2. Add a script file named `Collaboration`, paste the full contents of `Collaboration.gs`, and save it. If an older Collaboration file is present, replace that file; do not keep two copies of the same functions.
-3. Use the V8 runtime. An existing Apps Script manifest with explicit scopes needs spreadsheet access and `script.external_request` for this module. The original SNS project's broader manifest does not need to be copied into a separate analysis project.
-4. Select and run `checkOverseasCollaborationInput`. It checks the input and logs member and paper counts without calling external metadata APIs.
-5. Select and run `updateOverseasCollaborations`. Complete Google authorization if requested. Review the permissions on the actual Google page.
-6. Read the result and checks tabs. A `PENDING` status means some requests are waiting for the next batch or for service backoff; run the same function again later.
+## Set up a new spreadsheet
 
-## Read the output
+1. Create or populate `test` and `published_papers` using the [documented headers](DATA_FORMAT.md). Use the included [`code_v1.1.gs`](code_v1.1.gs) if you need the existing researchmap import workflow. That workflow provides **Social media → Initialize this spreadsheet** and **Update researchmap**.
+2. In the spreadsheet-bound Apps Script project, create a script file named `Collaboration`, paste in [`Collaboration.gs`](Collaboration.gs), and save.
+3. Use the V8 runtime. If the project declares explicit OAuth scopes, include spreadsheet access and external requests for the collaboration module. An OpenAlex credential can be stored as `OPENALEX_API_KEY` in **Project Settings → Script properties**.
+4. Run the input check and update as described above. Run the collaboration module manually. It creates no timer.
 
-- `Collaboration`: one listed researcher, paper, author and institution per row. Multiple institutions use separate rows.
-- `Collaboration_Checks`: exclusions, missing information, unresolved records and one summary per listed researcher. This tab is refreshed on each run.
-- `_Collaboration_Cache`: hidden metadata and retry cache. It contains no API credentials.
+## Review and rerun
 
-The result table keeps saved records and inserts missing ones. A saved row represents a listed researcher, paper, author and institution; the row count is not a unique collaborator count. Saved results outside the current five-year input window are retained. Review-status flags can be updated when new PubMed evidence conflicts with an existing row; other historical fields are retained for review.
+- In `Collaboration_Summary`, read the five-year overview first. Scroll right to see the annual columns. The latest year stands for the period through `Period End`.
+- Use `Collaboration_By_Collaborator`, `Collaboration_By_Country`, and `Collaboration_By_Institution` to review the breakdown for a selected researcher.
+- In `Collaboration_Shared_Collaborators`, check `Identity Basis` for provisional name matches and compare the counts next to each researcher with the distinct paper total. A header-only table means the current results contain no collaborator who meets the two-researcher threshold.
+- In `Collaboration_Checks`, use `Notes` and `Source URL` to review incomplete evidence. If a `PENDING_*` status appears, run the update again after any service backoff. `_Collaboration_Cache` retains metadata and retry state.
+- Refresh the researchmap input before analyzing a new data snapshot. Keep permanent annotations in a separate tab because the reporting and checks tabs are regenerated.
 
-## Updating later
-
-Update the member and paper input first, then manually run `updateOverseasCollaborations` again. V1 installs no timer and makes no social media publishing requests. Keep permanent manual annotations in a separate sheet because the checks tab is refreshed.
-
-## Common situations
-
-- **Another script is running**: wait for the current execution to finish; avoid starting overlapping runs.
-- **No paper data**: prepare `published_papers` using the importer or the documented format.
-- **Zero new rows**: existing rows may already be saved, or no additional author meets the evidence requirements. Read the member summary and checks.
-- **Missing affiliation**: a name was found but no usable affiliation was available from the queried metadata. This does not establish that the person has no overseas affiliation.
-- **Correction or identity review**: inspect the original paper and linked notice or source record before adding or using the result.
-
-For V1's coverage limits and future work, see the [README](../README.md).
+The collaboration module performs the OpenAlex lookup internally. For any older installation with a standalone OpenAlex extension, keep the integrated collaboration module as the update path for these reports.
